@@ -11,6 +11,7 @@
 
 class QCloseEvent;
 class QComboBox;
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -70,6 +71,7 @@ private:
     QWidget* buildBackupsPage();
     QWidget* buildIntegrationsPage();
     QWidget* buildAboutPage();
+    QWidget* buildDockerPage();
     void refreshFastFlags();
     void refreshProfiles();
     void refreshBackups();
@@ -112,6 +114,10 @@ private:
     QPushButton* m_saveButton = nullptr;
     QPushButton* m_saveAndRunButton = nullptr;
     QPlainTextEdit* m_activityLog = nullptr;
+    QLineEdit* m_dockerInstance = nullptr;
+    QPlainTextEdit* m_dockerLog = nullptr;
+    QTableWidget* m_dockerTable = nullptr;
+    QCheckBox* m_dockerWithMain = nullptr;
     QPushButton* m_launchButton = nullptr;
     QVector<NavigationEntry> m_navigation;
     QHash<QString, int> m_pageIndices;

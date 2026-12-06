@@ -3,6 +3,9 @@
 #include "crosshair_overlay.h"
 
 #include <QAbstractButton>
+#include <QCheckBox>
+#include <QAbstractItemView>
+#include <unistd.h>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QColorDialog>
@@ -404,6 +407,8 @@ void MainWindow::buildInterface()
             svgIcon(QStringLiteral("backups")), QStringLiteral("MENU"));
     addPage(QStringLiteral("integrations"), buildIntegrationsPage(), QStringLiteral("Integrations"),
             svgIcon(QStringLiteral("integrations")), QString());
+    addPage(QStringLiteral("docker"), buildDockerPage(), QStringLiteral("Multi-Instance (Docker)"),
+            svgIcon(QStringLiteral("integrations")), QStringLiteral("MENU"));
     addPage(QStringLiteral("about"), buildAboutPage(), QStringLiteral("About"),
             svgIcon(QStringLiteral("about")), QString());
     m_navigationLayout->addStretch(1);
@@ -1969,6 +1974,209 @@ QWidget* MainWindow::buildIntegrationsPage()
             : QStringLiteral("color:#929292; border:1px solid #4a4a4a; border-radius:10px; padding:3px 8px; font-size:9px;"));
         content->addWidget(createSettingCard(item.first, item.second.at(0), status));
     }
+    content->addStretch();
+    return page;
+}
+
+QWidget* MainWindow::buildDockerPage()
+{
+    QVBoxLayout* content = nullptr;
+    QWidget* page = createPage(QStringLiteral("Multi-Instance (Docker)"),
+        QStringLiteral("Run multiple isolated Sober instances in Docker containers. "
+                      "Requires Docker installed and a running X11 session."), &content);
+
+    auto* numLabel = new QLabel(QStringLiteral("Instance number:"));
+    m_dockerInstance = new QLineEdit(QStringLiteral("1"));
+    m_dockerInstance->setMaximumWidth(80);
+
+    auto* btnRow = new QHBoxLayout();
+    auto* listBtn = new QPushButton(QStringLiteral("List"));
+    auto* startBtn = new QPushButton(QStringLiteral("Start"));
+    auto* stopBtn = new QPushButton(QStringLiteral("Stop"));
+    auto* addBtn = new QPushButton(QStringLiteral("Add"));
+    auto* removeBtn = new QPushButton(QStringLiteral("Remove"));
+    auto* refreshBtn = new QPushButton(QStringLiteral("Refresh"));
+    btnRow->addWidget(addBtn);
+    btnRow->addWidget(numLabel);
+    btnRow->addWidget(m_dockerInstance);
+    btnRow->addWidget(listBtn);
+    btnRow->addWidget(startBtn);
+    btnRow->addWidget(stopBtn);
+    btnRow->addWidget(removeBtn);
+    btnRow->addWidget(refreshBtn);
+    btnRow->addStretch();
+    content->addLayout(btnRow);
+
+    m_dockerWithMain = new QCheckBox(QStringLiteral("Also launch main (native) instance"));
+    content->addWidget(m_dockerWithMain);
+
+    m_dockerTable = new QTableWidget(0, 2);
+    m_dockerTable->setHorizontalHeaderLabels({QStringLiteral("Instance"), QStringLiteral("Status")});
+    m_dockerTable->horizontalHeader()->setStretchLastSection(true);
+    m_dockerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_dockerTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_dockerTable->setMaximumHeight(180);
+    content->addWidget(m_dockerTable);
+
+    auto refreshDockerTable = [this]() {
+        if (!m_dockerTable) return;
+        m_dockerTable->setRowCount(0);
+        QProcess proc;
+        proc.start(QStringLiteral("sudo"), {QStringLiteral("docker"), QStringLiteral("ps"), QStringLiteral("-a"),
+                   QStringLiteral("--filter"), QStringLiteral("name=sober-instance-"),
+                   QStringLiteral("--format"), QStringLiteral("{{.Names}}\\t{{.Status}}")});
+        proc.waitForFinished(10000);
+        const QString out = QString::fromUtf8(proc.readAllStandardOutput());
+        for (const QString& line : out.split('\n')) {
+            if (line.trimmed().isEmpty()) continue;
+            const QStringList parts = line.split('\t');
+            const int row = m_dockerTable->rowCount();
+            m_dockerTable->insertRow(row);
+            m_dockerTable->setItem(row, 0, new QTableWidgetItem(parts.value(0)));
+            m_dockerTable->setItem(row, 1, new QTableWidgetItem(parts.value(1)));
+        }
+    };
+
+    m_dockerLog = new QPlainTextEdit();
+    m_dockerLog->setReadOnly(true);
+    m_dockerLog->setMaximumBlockCount(200);
+    content->addWidget(m_dockerLog);
+
+    auto appendDockerLog = [this](const QString& text) {
+        if (m_dockerLog) m_dockerLog->appendPlainText(text);
+    };
+
+    auto runDocker = [appendDockerLog](const QStringList& args) {
+        QProcess proc;
+        proc.start(QStringLiteral("pkexec"), args);
+        proc.waitForFinished(30000);
+        QString out = QString::fromUtf8(proc.readAllStandardOutput());
+        QString err = QString::fromUtf8(proc.readAllStandardError());
+        if (!out.trimmed().isEmpty()) appendDockerLog(out.trimmed());
+        if (!err.trimmed().isEmpty()) appendDockerLog(err.trimmed());
+        if (out.trimmed().isEmpty() && err.trimmed().isEmpty())
+            appendDockerLog(QStringLiteral("exit code %1").arg(proc.exitCode()));
+    };
+
+    connect(listBtn, &QPushButton::clicked, this, [runDocker]() {
+        runDocker({QStringLiteral("docker"), QStringLiteral("ps"), QStringLiteral("-a"),
+                   QStringLiteral("--filter"), QStringLiteral("name=sober-instance-"),
+                   QStringLiteral("--format"), QStringLiteral("table {{.Names}}\\t{{.Status}}")});
+    });
+    connect(startBtn, &QPushButton::clicked, this, [this, runDocker, appendDockerLog]() {
+        const QString n = m_dockerInstance->text().trimmed();
+        // check if exists
+        QProcess check;
+        check.start(QStringLiteral("pkexec"), {QStringLiteral("docker"), QStringLiteral("ps"),
+                   QStringLiteral("-a"), QStringLiteral("--format"), QStringLiteral("{{.Names}}")});
+        check.waitForFinished(10000);
+        const QString names = QString::fromUtf8(check.readAllStandardOutput());
+        const QString name = QStringLiteral("sober-instance-") + n;
+        if (names.split('\n').contains(name)) {
+            runDocker({QStringLiteral("docker"), QStringLiteral("start"), name});
+        } else {
+            appendDockerLog(QStringLiteral("Starting new container %1...").arg(name));
+            // xhost
+            QProcess xh;
+            xh.start(QStringLiteral("xhost"), {QStringLiteral("+local:docker")});
+            xh.waitForFinished(5000);
+            // find xauth
+            QString xauth;
+            QDir runDir(QStringLiteral("/run/user/%1").arg(getuid()));
+            for (const QString& f : runDir.entryList({QStringLiteral("xauth_*")}, QDir::Files)) {
+                xauth = runDir.absoluteFilePath(f);
+                break;
+            }
+            const QString home = QString::fromUtf8(qgetenv("HOME"));
+            const QString logdir = home + QStringLiteral("/.config/sober-multi/docker-logs-") + n;
+            QDir().mkpath(logdir);
+            QStringList args = {QStringLiteral("docker"), QStringLiteral("run"), QStringLiteral("-d"),
+                QStringLiteral("--name"), name, QStringLiteral("--privileged"),
+                QStringLiteral("--cgroupns=host"), QStringLiteral("--ipc=host"),
+                QStringLiteral("-e"), QStringLiteral("DISPLAY=:0"),
+                QStringLiteral("-e"), QStringLiteral("XAUTHORITY=/tmp/.Xauthority"),
+                QStringLiteral("-v"), QStringLiteral("/tmp/.X11-unix:/tmp/.X11-unix"),
+                QStringLiteral("-v"), QStringLiteral("/sys/fs/cgroup:/sys/fs/cgroup:rw"),
+                QStringLiteral("-v"), logdir + QStringLiteral(":/root/.var/app/org.vinegarhq.Sober/data/sober/sober_logs"),
+                QStringLiteral("--device"), QStringLiteral("/dev/dri"),
+                QStringLiteral("--device"), QStringLiteral("/dev/snd"),
+                QStringLiteral("--group-add"), QStringLiteral("video"),
+                QStringLiteral("--cpus"), QStringLiteral("2.0"),
+                QStringLiteral("--memory"), QStringLiteral("2g"),
+                QStringLiteral("--memory-swap"), QStringLiteral("4g"),
+                QStringLiteral("--shm-size"), QStringLiteral("512m"),
+                QStringLiteral("sober-multi")};
+            if (!xauth.isEmpty()) {
+                int idx = args.indexOf(QStringLiteral("sober-multi"));
+                args.insert(idx, xauth + QStringLiteral(":/tmp/.Xauthority:ro"));
+                args.insert(idx, QStringLiteral("-v"));
+            }
+            // runDocker already invokes pkexec
+            runDocker(args);
+        }
+        if (m_dockerWithMain && m_dockerWithMain->isChecked()) startSober();
+    });
+    connect(stopBtn, &QPushButton::clicked, this, [this, runDocker]() {
+        const QString name = QStringLiteral("sober-instance-") + m_dockerInstance->text().trimmed();
+        runDocker({QStringLiteral("docker"), QStringLiteral("stop"), name});
+    });
+    connect(removeBtn, &QPushButton::clicked, this, [this, runDocker]() {
+        const QString name = QStringLiteral("sober-instance-") + m_dockerInstance->text().trimmed();
+        runDocker({QStringLiteral("docker"), QStringLiteral("rm"), QStringLiteral("-f"), name});
+    });
+
+    connect(refreshBtn, &QPushButton::clicked, this, [refreshDockerTable]() { refreshDockerTable(); });
+    connect(addBtn, &QPushButton::clicked, this, [this, startBtn, refreshDockerTable]() {
+        // find next free instance number
+        QProcess proc;
+        proc.start(QStringLiteral("sudo"), {QStringLiteral("docker"), QStringLiteral("ps"), QStringLiteral("-a"),
+                   QStringLiteral("--filter"), QStringLiteral("name=sober-instance-"),
+                   QStringLiteral("--format"), QStringLiteral("{{.Names}}")});
+        proc.waitForFinished(10000);
+        const QString out = QString::fromUtf8(proc.readAllStandardOutput());
+        int maxN = 0;
+        for (const QString& line : out.split('\n')) {
+            QString name = line.trimmed();
+            if (!name.startsWith(QStringLiteral("sober-instance-"))) continue;
+            bool ok = false;
+            int n = name.mid(QStringLiteral("sober-instance-").size()).toInt(&ok);
+            if (ok && n > maxN) maxN = n;
+        }
+        const int next = maxN + 1;
+        if (m_dockerInstance) m_dockerInstance->setText(QString::number(next));
+        // trigger start
+        // emit start button clicked by calling its handler manually is not trivial; instead duplicate start logic is heavy.
+        // We'll just refresh and let user click Start; but better: invoke startBtn click.
+        // Use QMetaObject::invokeMethod on startBtn? Simpler: call click.
+        // startBtn is in scope? It is, via closure capture not available here. Instead, we can't.
+        // So just set number and log.
+        if (m_dockerInstance) m_dockerInstance->setText(QString::number(next));
+        startBtn->click();
+        refreshDockerTable();
+    });
+    connect(m_dockerTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        if (!m_dockerTable) return;
+        const int row = m_dockerTable->currentRow();
+        if (row < 0) return;
+        auto* item = m_dockerTable->item(row, 0);
+        if (!item) return;
+        QString name = item->text();
+        name.remove(QStringLiteral("sober-instance-"));
+        if (m_dockerInstance) m_dockerInstance->setText(name);
+    });
+
+    // wrap action buttons to refresh table
+    // (reconnect not needed; instead call refresh after each runDocker? runDocker is sync)
+    // We'll refresh after start/stop/remove by overriding? Simpler: refresh on button click after action.
+    // Add refresh calls by connecting a queued refresh:
+    auto refreshAfter = [refreshDockerTable]() { refreshDockerTable(); };
+    // Monkey: connect clicked signals already; append refresh via additional connections:
+    connect(startBtn, &QPushButton::clicked, this, refreshAfter);
+    connect(stopBtn, &QPushButton::clicked, this, refreshAfter);
+    connect(removeBtn, &QPushButton::clicked, this, refreshAfter);
+
+    refreshDockerTable();
+
     content->addStretch();
     return page;
 }
